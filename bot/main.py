@@ -27,6 +27,7 @@ from audio import AudioProcessor
 from analyzer import AudioFeatureExtractor
 from gp5_mapper import ToneAnalyzer
 from renderer import PresetRenderer, TextRenderer
+from prst_generator import PRSTGenerator, GP5Preset
 
 # Configurar logging
 logging.basicConfig(
@@ -47,9 +48,12 @@ class PedaleraBot:
         if not self.token:
             raise ValueError("TELEGRAM_BOT_TOKEN no está configurado")
         
+        self.temp_path = Path(os.getenv('DOWNLOAD_PATH', './temp'))
+        self.output_path = Path(os.getenv('OUTPUT_PATH', './output'))
+        
         self.audio_processor = AudioProcessor(
-            temp_path=os.getenv('DOWNLOAD_PATH', './temp'),
-            output_path=os.getenv('OUTPUT_PATH', './output')
+            temp_path=self.temp_path,
+            output_path=self.output_path
         )
         self.feature_extractor = AudioFeatureExtractor()
         self.tone_analyzer = ToneAnalyzer()
@@ -63,6 +67,9 @@ class PedaleraBot:
             self.renderer = TextRenderer()
             self.use_images = False
         
+        # Generador de archivos .prst para Valeton GP-5
+        self.prst_generator = PRSTGenerator()
+        
         # Diccionario para seguimiento de jobs
         self.active_jobs = {}
     
@@ -75,6 +82,7 @@ class PedaleraBot:
         application.add_handler(CommandHandler("help", self.cmd_help))
         application.add_handler(CommandHandler("status", self.cmd_status))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
+        application.add_handler(MessageHandler(filters.AUDIO | filters.VOICE | filters.Document.AUDIO, self.handle_audio))
         
         logger.info("Bot iniciado")
         application.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -87,15 +95,17 @@ class PedaleraBot:
 Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton GP-5**.
 
 **Cómo usar:**
-1. Envíame un link de YouTube con guitarra
-2. Analizo el tono del audio
-3. Te envío los parámetros para tu pedalera
+1. Envíame un link de YouTube con guitarra o un archivo de audio
+2. Analizo el tono del audio con Demucs AI
+3. Te envío:
+   - 🖼️ Imagen con los parámetros
+   - 📱 Archivo .prst para importar en la app Valeton Suite
 
 **Comandos:**
 /help - Ver ayuda
 /status - Estado del sistema
 
-⚠️ **Nota:** El proceso puede tardar 2-5 minutos.
+⚠️ **Nota:** El proceso puede tardar 2-5 minutos por la separación de stems.
         """
         
         await update.message.reply_text(welcome_text, parse_mode='Markdown')
@@ -106,10 +116,9 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
 🎸 **Ayuda de Pedalera**
 
 **Pasos para usar:**
-1. Busca una canción en YouTube
-2. Copia el link del video
-3. Envíamelo por aquí
-4. Espera el análisis
+1. Busca una canción en YouTube o prepara un archivo MP3/WAV
+2. Envíame el link o el archivo de audio
+3. Espera el análisis con Demucs AI
 
 **¿Qué analiza?**
 - Tipo de distorsión (Clean, Crunch, High Gain)
@@ -118,12 +127,14 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
 - Efectos (Delay, Reverb)
 
 **Salida:**
-- Parámetros específicos para Valeton GP-5
+- 🖼️ Imagen con parámetros Valeton GP-5
+- 📱 Archivo .prst listo para importar en la app
 - Modelo de amplificador recomendado
-- Settings de NR, Drive, EQ
-- Delay/Reverb sugeridos
+- Settings de NR, Drive, EQ, Delay/Reverb
 
 **Tip:** Mejor con canciones donde la guitarra sea prominente.
+
+**Importante:** Para usar el archivo .prst, abre la app Valeton Suite y ve a Import/Export.
         """
         
         await update.message.reply_text(help_text, parse_mode='Markdown')
@@ -236,13 +247,60 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
             # Analizar y generar preset
             preset = self.tone_analyzer.analyze(features)
             
-            # Paso 4: Generar output
+            # Paso 4: Generar output (imagen + archivo .prst)
             await self._update_status(message, job_id, 4, "Generando preset...")
             
-            # Generar imagen o texto
+            # Generar imagen
             if self.use_images:
                 output_file = Path(os.getenv('OUTPUT_PATH', './output')) / f"pedalera_{job_id}.png"
                 buffer = self.renderer.render_preset(preset, features, output_file)
+                
+                # Generar archivo .prst con valores del análisis
+                # Extraer valores del preset analizado
+                amp_gain = 50
+                drive_on = False
+                
+                # Intentar extraer valores del preset
+                if hasattr(preset, 'drive_params') and preset.drive_params:
+                    amp_gain = preset.drive_params.get('Gain', 50)
+                    drive_on = amp_gain > 60
+                
+                if hasattr(preset, 'eq_params') and preset.eq_params:
+                    bass = preset.eq_params.get('Bass', 50)
+                    mid = preset.eq_params.get('Mid', 50)
+                    treble = preset.eq_params.get('Treble', 50)
+                    presence = preset.eq_params.get('Presence', 50)
+                else:
+                    bass = mid = treble = presence = 50
+                
+                # Mapear amp model
+                amp_model_map = {
+                    'Clean': 5, 'Twin': 0, 'Tweed': 1, 'Brit': 10,
+                    'AC30': 7, 'Plexi': 11, 'Marshall': 12, 'Rectifier': 15,
+                    'High Gain': 16, 'Metal': 16
+                }
+                amp_model = 10  # Default Brit 800
+                for key, val in amp_model_map.items():
+                    if key.lower() in str(preset.amp_model).lower():
+                        amp_model = val
+                        break
+                
+                prst_preset = GP5Preset(
+                    name=f"Pedalera_{job_id[:6]}",
+                    slot=50,
+                    amp_model=amp_model,
+                    amp_gain=amp_gain,
+                    bass=bass,
+                    mid_treble=mid,
+                    drive_on=33 if drive_on else 0,
+                    drive_type=1 if drive_on else 0,
+                    drive_gain=amp_gain if drive_on else 0,
+                    master_volume=160,
+                    presence=presence,
+                    reverb=0
+                )
+                prst_path = self.output_path / f"pedalera_{job_id}.prst"
+                self.prst_generator.generate_from_analysis(prst_preset, prst_path)
                 
                 # Enviar imagen
                 await message.delete()
@@ -255,6 +313,16 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
                             f"Source: {url}",
                     parse_mode='Markdown'
                 )
+                
+                # Enviar archivo .prst
+                if prst_path.exists():
+                    with open(prst_path, 'rb') as f:
+                        await update.message.reply_document(
+                            document=f,
+                            filename=f"pedalera_{job_id}.prst",
+                            caption=f"📱 Archivo para Valeton GP-5\n\nImporta este archivo en la app Valeton Suite"
+                        )
+                    prst_path.unlink(missing_ok=True)
             else:
                 # Modo texto
                 text_output = self.renderer.render_preset(preset, features)
@@ -311,6 +379,189 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
         import re
         youtube_regex = r'(https?://)?(www\.)?(youtube|youtu|youtube-nocookie)\.(com|be)/(watch\?v=|embed/|v/|.+\?v=)?([^\u0026=%\?]{11})'
         return bool(re.match(youtube_regex, text))
+    
+    async def handle_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Procesa archivos de audio subidos directamente"""
+        chat_id = update.effective_chat.id
+        
+        # Determinar tipo de archivo
+        if update.message.audio:
+            audio_file = update.message.audio
+            file_name = audio_file.file_name or f"audio_{audio_file.file_id}.mp3"
+        elif update.message.voice:
+            audio_file = update.message.voice
+            file_name = f"voice_{audio_file.file_id}.ogg"
+        elif update.message.document:
+            audio_file = update.message.document
+            file_name = audio_file.file_name or f"doc_{audio_file.file_id}"
+        else:
+            await update.message.reply_text("❌ Formato no reconocido")
+            return
+        
+        # Verificar formato
+        if not any(file_name.lower().endswith(ext) for ext in ['.mp3', '.wav', '.ogg', '.m4a', '.flac']):
+            await update.message.reply_text(
+                "⚠️ Formato no soportado\n\n"
+                "Envía archivos: MP3, WAV, OGG, M4A, FLAC"
+            )
+            return
+        
+        job_id = str(uuid.uuid4())[:8]
+        
+        # Escapar nombre de archivo para Markdown
+        safe_file_name = file_name[:30].replace('_', '\\_').replace('*', '\\*').replace('`', '\\`')
+        
+        # Mensaje inicial
+        processing_msg = await update.message.reply_text(
+            f"🎸 Procesando audio...\n\n"
+            f"🆔 Job ID: {job_id}\n"
+            f"📁 Archivo: {safe_file_name}...\n"
+            f"⏳ Paso 1/3: Descargando archivo..."
+        )
+        
+        self.active_jobs[job_id] = {
+            'chat_id': chat_id,
+            'file_name': file_name,
+            'message_id': processing_msg.message_id,
+            'status': 'downloading'
+        }
+        
+        # Procesar en background
+        asyncio.create_task(
+            self._process_audio_file(job_id, audio_file, file_name, update, processing_msg)
+        )
+    
+    async def _process_audio_file(self, job_id: str, audio_file, file_name: str, update: Update, message):
+        """Procesa el archivo de audio en background"""
+        try:
+            # Paso 1: Descargar archivo
+            await self._update_status_audio(message, job_id, 1, "Descargando archivo...")
+            
+            file_obj = await audio_file.get_file()
+            audio_path = self.temp_path / f"{job_id}_{file_name}"
+            await file_obj.download_to_drive(str(audio_path))
+            
+            if not audio_path.exists():
+                await message.edit_text(f"❌ Error en Job {job_id}\n\nNo se pudo descargar el archivo.")
+                del self.active_jobs[job_id]
+                return
+            
+            logger.info(f"Archivo descargado: {audio_path}")
+            
+            # Paso 2: Extraer stem de guitarra
+            await self._update_status_audio(message, job_id, 2, "Separando guitarra con Demucs...")
+            guitar_path = await self.audio_processor.extract_guitar_stem(audio_path, job_id)
+            
+            # Paso 3: Analizar audio
+            await self._update_status_audio(message, job_id, 3, "Analizando tono...")
+            
+            features = self.feature_extractor.extract_features(
+                guitar_path,
+                song_name=file_name[:50],
+                artist="Audio Upload"
+            )
+            
+            preset = self.tone_analyzer.analyze(features)
+            
+            # Generar output (imagen + archivo .prst)
+            await message.edit_text(f"🎸 Generando preset GP-5...\n\n🆔 Job ID: {job_id}")
+            
+            # Generar imagen
+            if self.use_images:
+                output_file = Path(os.getenv('OUTPUT_PATH', './output')) / f"pedalera_{job_id}.png"
+                buffer = self.renderer.render_preset(preset, features, output_file)
+                
+                # Generar archivo .prst
+                amp_gain = preset.drive_params.get('Gain', 50) if hasattr(preset, 'drive_params') and preset.drive_params else 50
+                drive_on = amp_gain > 60
+                
+                if hasattr(preset, 'eq_params') and preset.eq_params:
+                    bass = preset.eq_params.get('Bass', 50)
+                    mid = preset.eq_params.get('Mid', 50)
+                    treble = preset.eq_params.get('Treble', 50)
+                    presence = preset.eq_params.get('Presence', 50)
+                else:
+                    bass = mid = treble = presence = 50
+                
+                # Mapear amp model
+                amp_model_map = {
+                    'Clean': 5, 'Twin': 0, 'Tweed': 1, 'Brit': 10,
+                    'AC30': 7, 'Plexi': 11, 'Marshall': 12, 'Rectifier': 15,
+                    'High Gain': 16, 'Metal': 16
+                }
+                amp_model = 10
+                for key, val in amp_model_map.items():
+                    if key.lower() in str(preset.amp_model).lower():
+                        amp_model = val
+                        break
+                
+                prst_preset = GP5Preset(
+                    name=f"Pedalera_{job_id[:6]}",
+                    slot=50,
+                    amp_model=amp_model,
+                    amp_gain=amp_gain,
+                    bass=bass,
+                    mid_treble=mid,
+                    drive_on=33 if drive_on else 0,
+                    drive_type=1 if drive_on else 0,
+                    drive_gain=amp_gain if drive_on else 0,
+                    master_volume=160,
+                    presence=presence,
+                    reverb=0
+                )
+                prst_path = self.output_path / f"pedalera_{job_id}.prst"
+                self.prst_generator.generate_from_analysis(prst_preset, prst_path)
+                
+                await message.delete()
+                safe_name = file_name[:40].replace('_', ' ').replace('*', ' ').replace('`', ' ')
+                
+                # Enviar imagen
+                await update.message.reply_photo(
+                    photo=buffer,
+                    caption=f"🎸 Preset GP-5 generado\n\n🆔 Job: {job_id}\n📝 {preset.description}\n🎵 Amp: {preset.amp_model.value}\n\n📁 Archivo: {safe_name}"
+                )
+                
+                # Enviar archivo .prst si existe
+                if prst_path.exists():
+                    with open(prst_path, 'rb') as f:
+                        await update.message.reply_document(
+                            document=f,
+                            filename=f"pedalera_{job_id}.prst",
+                            caption=f"📱 Archivo para Valeton GP-5\n\nImporta este archivo en la app Valeton Suite"
+                        )
+                    prst_path.unlink(missing_ok=True)
+            else:
+                text_output = self.renderer.render_preset(preset, features)
+                await message.delete()
+                await update.message.reply_text(f"🎸 Preset GP-5 generado\n\n🆔 Job: {job_id}\n{text_output[:3000]}")
+            
+            # Limpiar
+            self.audio_processor.cleanup(job_id)
+            del self.active_jobs[job_id]
+            
+        except Exception as e:
+            logger.error(f"Error procesando audio {job_id}: {e}")
+            await message.edit_text(f"❌ Error en Job {job_id}\n\nOcurrió un error: {str(e)[:100]}")
+            self.audio_processor.cleanup(job_id)
+            del self.active_jobs[job_id]
+    
+    async def _update_status_audio(self, message, job_id: str, step: int, text: str):
+        """Actualiza el mensaje de estado para archivos de audio"""
+        steps = ["⏳", "⏳", "⏳"]
+        for i in range(step):
+            steps[i] = "✅"
+        steps[step - 1] = "🔄"
+        
+        status_text = (
+            f"🎸 Procesando audio...\n\n"
+            f"🆔 Job ID: {job_id}\n\n"
+            f"{steps[0]} Descargar archivo\n"
+            f"{steps[1]} Separar guitarra (Demucs)\n"
+            f"{steps[2]} Analizar tono\n\n"
+            f"🔄 {text}"
+        )
+        
+        await message.edit_text(status_text)
 
 
 def main():
