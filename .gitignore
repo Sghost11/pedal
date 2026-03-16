@@ -1,0 +1,34 @@
+# Pedalera
+
+.env
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Temporales
+temp/*
+!temp/.gitkeep
+output/*
+!output/.gitkeep
+
+# Archivos GP5 generados (si no quieres versionarlos)
+# *.gp5
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Sistema
+.DS_Store
+Thumbs.db

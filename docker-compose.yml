@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  pedalera:
+    build: .
+    container_name: pedalera-bot
+    env_file:
+      - .env
+    volumes:
+      - ./temp:/app/temp
+      - ./output:/app/output
+    restart: unless-stopped
+    # Si necesitas GPU para procesamiento más rápido:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]

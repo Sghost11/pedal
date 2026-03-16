@@ -1,0 +1,10 @@
+yt-dlp
+python-telegram-bot
+librosa
+numpy
+pydub
+python-dotenv
+aiohttp
+aiofiles
+Pillow
+demucs
