@@ -28,6 +28,7 @@ from analyzer import AudioFeatureExtractor
 from gp5_mapper import ToneAnalyzer
 from renderer import PresetRenderer, TextRenderer
 from prst_generator import PRSTGenerator, GP5Preset
+from llm_service import KimiAnalyzer
 
 # Configurar logging
 logging.basicConfig(
@@ -70,6 +71,9 @@ class PedaleraBot:
         # Generador de archivos .prst para Valeton GP-5
         self.prst_generator = PRSTGenerator()
         
+        # Analizador de texto con LLM (Kimi)
+        self.kimi = KimiAnalyzer()
+        
         # Diccionario para seguimiento de jobs
         self.active_jobs = {}
     
@@ -81,7 +85,7 @@ class PedaleraBot:
         application.add_handler(CommandHandler("start", self.cmd_start))
         application.add_handler(CommandHandler("help", self.cmd_help))
         application.add_handler(CommandHandler("status", self.cmd_status))
-        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
         application.add_handler(MessageHandler(filters.AUDIO | filters.VOICE | filters.Document.AUDIO, self.handle_audio))
         
         logger.info("Bot iniciado")
@@ -380,6 +384,73 @@ Soy un bot que analiza canciones de YouTube y genera presets para tu **Valeton G
         youtube_regex = r'(https?://)?(www\.)?(youtube|youtu|youtube-nocookie)\.(com|be)/(watch\?v=|embed/|v/|.+\?v=)?([^\u0026=%\?]{11})'
         return bool(re.match(youtube_regex, text))
     
+
+
+    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Procesa mensajes de texto para generar presets con IA"""
+        query = update.message.text
+        
+        message = await update.message.reply_text(
+            f"🎸 Consultando a la IA por el tono de: *{query}*...\n\n"
+            "⏳ Dame un par de segundos.",
+            parse_mode='Markdown'
+        )
+        
+        try:
+            # Consultar a Kimi
+            loop = asyncio.get_event_loop()
+            preset_data = await loop.run_in_executor(None, self.kimi.get_preset_for_query, query)
+            
+            if not preset_data:
+                await message.edit_text("❌ No pude obtener los parámetros de la IA. Intenta con otro artista o canción.")
+                return
+                
+            # Construir objeto GP5Preset
+            prst_preset = GP5Preset(
+                name=preset_data.get('name', 'AI Preset')[:15],
+                slot=60,
+                amp_model=preset_data.get('amp_model', 0),
+                amp_gain=preset_data.get('amp_gain', 50),
+                bass=preset_data.get('bass', 50),
+                mid_treble=preset_data.get('mid_treble', 50),
+                drive_on=preset_data.get('drive_on', 0),
+                drive_type=preset_data.get('drive_type', 0),
+                drive_gain=preset_data.get('drive_gain', 0)
+            )
+            
+            job_id = str(uuid.uuid4())[:8]
+            prst_path = self.output_path / f"kimi_{job_id}.prst"
+            self.prst_generator.generate_from_analysis(prst_preset, prst_path)
+            
+            desc = preset_data.get('description', '')
+            
+            response_text = (
+                f"✅ **¡Preset generado con IA!**\n\n"
+                f"🎸 *{query}*\n\n"
+                f"📝 *Análisis de Kimi:*\n"
+                f"{desc}\n\n"
+                f"⚙️ *Parámetros básicos:*\n"
+                f"• Amp Model: {prst_preset.amp_model} (Gain: {prst_preset.amp_gain})\n"
+                f"• EQ: Bass {prst_preset.bass} | Mid/Treble {prst_preset.mid_treble}\n"
+                f"• Drive: {'Sí' if prst_preset.drive_on else 'No'} (Tipo {prst_preset.drive_type}, Gain {prst_preset.drive_gain})\n\n"
+                f"👇 Descarga el archivo e impórtalo en Valeton Suite."
+            )
+            
+            await message.edit_text(response_text, parse_mode='Markdown')
+            
+            if prst_path.exists():
+                with open(prst_path, 'rb') as f:
+                    await update.message.reply_document(
+                        document=f,
+                        filename=f"{prst_preset.name.replace(' ', '_')}.prst",
+                        caption="📱 Importar en Valeton Suite"
+                    )
+                prst_path.unlink(missing_ok=True)
+                
+        except Exception as e:
+            logger.error(f"Error procesando texto: {e}")
+            await message.edit_text("❌ Hubo un error al generar el preset.")
+
     async def handle_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Procesa archivos de audio subidos directamente"""
         chat_id = update.effective_chat.id

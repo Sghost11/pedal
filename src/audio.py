@@ -88,7 +88,7 @@ class AudioProcessor:
         output_dir.mkdir(exist_ok=True)
         
         cmd = [
-            "python", "-m", "demucs.separate",
+            "python3", "-m", "demucs.separate",
             "--out", str(output_dir),
             "--filename", "{stem}.{ext}",
             "-n", "htdemucs",  # Modelo por defecto
